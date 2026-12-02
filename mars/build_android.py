@@ -5,6 +5,7 @@ import glob
 import time
 import shutil
 import platform
+import subprocess
 
 from mars_utils import *
 
@@ -13,10 +14,6 @@ SCRIPT_PATH = os.path.split(os.path.realpath(__file__))[0]
 
 def system_is_windows():
     return platform.system() == 'Windows'
-
-def system_architecture_is64():
-    return platform.machine().endswith('64')
-
 
 if system_is_windows():
     ANDROID_GENERATOR = '-G "Unix Makefiles"'
@@ -43,35 +40,107 @@ ANDROID_XLOG_SYMBOL_PATH = 'libraries/mars_xlog_sdk/obj/local/'
 ANDROID_XLOG_LIBS_PATH = 'libraries/mars_xlog_sdk/libs/'
 
 
-ANDROID_STRIP_FILE = {
-        'armeabi': NDK_ROOT + '/toolchains/arm-linux-androideabi-4.9/prebuilt/%s/bin/arm-linux-androideabi-strip',
-        'armeabi-v7a': NDK_ROOT + '/toolchains/arm-linux-androideabi-4.9/prebuilt/%s/bin/arm-linux-androideabi-strip',
-        'x86': NDK_ROOT + '/toolchains/x86-4.9/prebuilt/%s/bin/i686-linux-android-strip',
-        'arm64-v8a': NDK_ROOT + '/toolchains/aarch64-linux-android-4.9/prebuilt/%s/bin/aarch64-linux-android-strip',
-        'x86_64': NDK_ROOT + '/toolchains/x86_64-4.9/prebuilt/%s/bin/x86_64-linux-android-strip',
-         }
-
-
-ANDROID_STL_FILE = {
-        'armeabi': NDK_ROOT + '/sources/cxx-stl/llvm-libc++/libs/armeabi/libc++_shared.so',
-        'armeabi-v7a': NDK_ROOT + '/sources/cxx-stl/llvm-libc++/libs/armeabi-v7a/libc++_shared.so',
-        'x86': NDK_ROOT + '/sources/cxx-stl/llvm-libc++/libs/x86/libc++_shared.so',
-        'arm64-v8a': NDK_ROOT + '/sources/cxx-stl/llvm-libc++/libs/arm64-v8a/libc++_shared.so',
-        'x86_64': NDK_ROOT + '/sources/cxx-stl/llvm-libc++/libs/x86_64/libc++_shared.so',
+ANDROID_ABI_TRIPLES = {
+        'armeabi-v7a': 'arm-linux-androideabi',
+        'arm64-v8a': 'aarch64-linux-android',
+        'x86': 'i686-linux-android',
+        'x86_64': 'x86_64-linux-android',
         }
 
 
+def get_llvm_prebuilt_dir():
+    prebuilt_root = os.path.join(NDK_ROOT, 'toolchains', 'llvm', 'prebuilt')
+    candidates = glob.glob(os.path.join(prebuilt_root, '*'))
+    if not candidates:
+        raise RuntimeError('LLVM toolchain not found under %s. Android NDK r28 or newer is required.' % prebuilt_root)
+
+    host_prefix = {
+            'Darwin': 'darwin-',
+            'Linux': 'linux-',
+            'Windows': 'windows-',
+            }.get(platform.system())
+    for candidate in candidates:
+        if host_prefix and os.path.basename(candidate).startswith(host_prefix):
+            return candidate
+    raise RuntimeError('No LLVM toolchain for host %s under %s' % (platform.system(), prebuilt_root))
+
+
+def require_supported_ndk():
+    properties_path = os.path.join(NDK_ROOT, 'source.properties')
+    with open(properties_path, 'r') as properties_file:
+        for line in properties_file:
+            if line.startswith('Pkg.Revision'):
+                revision = line.split('=', 1)[1].strip()
+                if int(revision.split('.', 1)[0]) < 28:
+                    raise RuntimeError(
+                            'Android NDK r28 or newer is required for 16 KiB page-size support; found %s'
+                            % revision)
+                return
+    raise RuntimeError('Unable to read the NDK revision from %s' % properties_path)
+
+
 def get_android_strip_cmd(arch):
-
-    system_str = platform.system().lower()
-    if (system_architecture_is64()):
-        system_str = system_str + '-x86_64'
-    else:
-        pass
-
-    strip_cmd = ANDROID_STRIP_FILE[arch] %(system_str)
+    if arch not in ANDROID_ABI_TRIPLES:
+        raise RuntimeError('Unsupported Android ABI: %s' % arch)
+    strip_cmd = os.path.join(get_llvm_prebuilt_dir(), 'bin', 'llvm-strip')
     print('Android strip cmd:%s' %(strip_cmd))
     return strip_cmd
+
+
+def get_android_stl_file(arch):
+    if arch not in ANDROID_ABI_TRIPLES:
+        raise RuntimeError('Unsupported Android ABI: %s' % arch)
+    return os.path.join(
+            get_llvm_prebuilt_dir(),
+            'sysroot',
+            'usr',
+            'lib',
+            ANDROID_ABI_TRIPLES[arch],
+            'libc++_shared.so')
+
+
+def verify_elf_alignment(path, minimum_alignment):
+    readelf = os.path.join(get_llvm_prebuilt_dir(), 'bin', 'llvm-readelf')
+    result = subprocess.run(
+            [readelf, '-lW', path],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True)
+    load_alignments = []
+    load_segments = []
+    relro_segments = []
+    for line in result.stdout.splitlines():
+        columns = line.split()
+        if not columns:
+            continue
+        if columns[0] == 'LOAD':
+            load_alignments.append(int(columns[-1], 0))
+            virtual_address = int(columns[2], 0)
+            load_segments.append((virtual_address, virtual_address + int(columns[5], 0)))
+        elif columns[0] == 'GNU_RELRO':
+            virtual_address = int(columns[2], 0)
+            relro_segments.append((virtual_address, virtual_address + int(columns[5], 0)))
+    if not load_alignments:
+        raise RuntimeError('No ELF LOAD segments found in %s' % path)
+    if min(load_alignments) < minimum_alignment:
+        raise RuntimeError(
+                '%s has LOAD alignment %d, expected at least %d'
+                % (path, min(load_alignments), minimum_alignment))
+
+    for relro_start, relro_end in relro_segments:
+        if relro_end % minimum_alignment == 0:
+            continue
+        containing_loads = [
+                (load_start, load_end)
+                for load_start, load_end in load_segments
+                if load_start <= relro_start and relro_end <= load_end
+                ]
+        if not containing_loads or all(load_end != relro_end for _, load_end in containing_loads):
+            raise RuntimeError(
+                    '%s has an unaligned GNU_RELRO end address 0x%x followed by writable data'
+                    % (path, relro_end))
+    print('Verified %d-byte ELF alignment: %s' % (minimum_alignment, path))
 
 
 def build_android(incremental, arch, target_option=''):
@@ -121,15 +190,20 @@ def build_android(incremental, arch, target_option=''):
         shutil.copy(f, symbol_path)
         shutil.copy(f, lib_path)
 
-    # copy stl
-    shutil.copy(ANDROID_STL_FILE[arch], symbol_path)
-    shutil.copy(ANDROID_STL_FILE[arch], lib_path)
+    # Copy the modern NDK's shared C++ runtime for this ABI.
+    stl_file = get_android_stl_file(arch)
+    shutil.copy(stl_file, symbol_path)
+    shutil.copy(stl_file, lib_path)
 
 
-    #strip
+    # Strip release binaries, then enforce 16 KiB alignment for the 64-bit
+    # ABIs used by 16 KiB devices. Android's official check keeps 32-bit ABIs
+    # at their existing 4 KiB requirement.
     strip_cmd = get_android_strip_cmd(arch)
+    minimum_alignment = 16384 if arch in ('arm64-v8a', 'x86_64') else 4096
     for f in glob.glob('%s/*.so' %(lib_path)):
-        os.system('%s %s' %(strip_cmd, f))
+        subprocess.run([strip_cmd, f], check=True)
+        verify_elf_alignment(f, minimum_alignment)
 
     print('==================Output========================')
     print('libs(release): %s' %(lib_path))
@@ -143,7 +217,8 @@ def build_android(incremental, arch, target_option=''):
 
 def main(incremental, archs, target_option='', tag=''):
     if not check_ndk_env():
-        return
+        return False
+    require_supported_ndk()
 
     gen_mars_revision_file(SCRIPT_PATH + '/comm', tag)
 
@@ -155,31 +230,34 @@ def main(incremental, archs, target_option='', tag=''):
 
     for arch in archs:
         if not build_android(incremental, arch, target_option):
-            return
+            return False
+    return True
 
 if __name__ == '__main__':
 
+    success = True
     while True:
         if len(sys.argv) >= 3:
             archs = sys.argv[2:]
-            main(False, archs, tag=sys.argv[1])
+            success = main(False, archs, tag=sys.argv[1])
             break
         else:
             archs = {'armeabi-v7a', 'arm64-v8a'}
             num = input('Enter menu:\n1. Clean && build mars.\n2. Build incrementally mars.\n3. Clean && build xlog.\n4. Exit\n')
             if num == '1':
-                main(False, archs)
+                success = main(False, archs)
                 break
             elif num == '2':
-                main(True, archs)
+                success = main(True, archs)
                 break
             elif num == '3':
-                main(False, archs, '--target libzstd_static marsxlog')
+                success = main(False, archs, '--target libzstd_static marsxlog')
                 break
             elif num == '4':
                 break
             else:
-                main(False, archs)
+                success = main(False, archs)
                 break
+    sys.exit(0 if success else 1)
 
 
