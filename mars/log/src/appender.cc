@@ -87,6 +87,7 @@ static std::string sg_logfileprefix;
 static Mutex sg_mutex_log_file;
 static FILE* sg_logfile = NULL;
 static time_t sg_openfiletime = 0;
+static time_t sg_last_file_time = 0;
 static std::string sg_current_dir;
 
 static Mutex sg_mutex_buffer_async;
@@ -426,37 +427,40 @@ static bool __writefile(const void* _data, size_t _len, FILE* _file) {
     return true;
 }
 
-static bool __openlogfile(const std::string& _log_dir) {
+static bool __openlogfile(const std::string& _log_dir, const timeval& _tv) {
     if (sg_logdir.empty()) return false;
 
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-
     if (NULL != sg_logfile) {
-        time_t sec = tv.tv_sec;
+        time_t sec = _tv.tv_sec;
         tm tcur = *localtime((const time_t*)&sec);
         tm filetm = *localtime(&sg_openfiletime);
 
-        if (filetm.tm_year == tcur.tm_year && filetm.tm_mon == tcur.tm_mon && filetm.tm_mday == tcur.tm_mday && sg_current_dir == _log_dir) return true;
+        if (filetm.tm_year == tcur.tm_year && filetm.tm_mon == tcur.tm_mon &&
+            filetm.tm_mday == tcur.tm_mday && sg_current_dir == _log_dir) {
+            // Synchronous writes keep the file open between calls.
+            if (sg_max_file_size == 0) return true;
+            const auto size = ftell(sg_logfile);
+            if (size >= 0 && static_cast<uint64_t>(size) <= sg_max_file_size) return true;
+        }
 
         fclose(sg_logfile);
         sg_logfile = NULL;
     }
 
-    static time_t s_last_time = 0;
     static uint64_t s_last_tick = 0;
     static char s_last_file_path[1024] = {0};
 
     uint64_t now_tick = gettickcount();
-    time_t now_time = tv.tv_sec;
+    time_t now_time = _tv.tv_sec;
 
-    sg_openfiletime = tv.tv_sec;
+    sg_openfiletime = _tv.tv_sec;
     sg_current_dir = _log_dir;
 
     char logfilepath[1024] = {0};
-    __make_logfilename(tv, _log_dir, sg_logfileprefix.c_str(), LOG_EXT, logfilepath , 1024);
+    __make_logfilename(_tv, _log_dir, sg_logfileprefix.c_str(), LOG_EXT, logfilepath, sizeof(logfilepath));
 
-    if (now_time < s_last_time) {
+    // Without size-based rotation, preserve the exact previous path.
+    if (now_time < sg_last_file_time) {
         sg_logfile = fopen(s_last_file_path, "ab");
 
         if (NULL == sg_logfile) {
@@ -476,9 +480,9 @@ static bool __openlogfile(const std::string& _log_dir) {
     }
 
 
-    if (0 != s_last_time && (now_time - s_last_time) > (time_t)((now_tick - s_last_tick) / 1000 + 300)) {
+    if (0 != sg_last_file_time && (now_time - sg_last_file_time) > (time_t)((now_tick - s_last_tick) / 1000 + 300)) {
 
-        struct tm tm_tmp = *localtime((const time_t*)&s_last_time);
+        struct tm tm_tmp = *localtime((const time_t*)&sg_last_file_time);
         char last_time_str[64] = {0};
         strftime(last_time_str, sizeof(last_time_str), "%Y-%m-%d %z %H:%M:%S", &tm_tmp);
 
@@ -487,7 +491,8 @@ static bool __openlogfile(const std::string& _log_dir) {
         strftime(now_time_str, sizeof(now_time_str), "%Y-%m-%d %z %H:%M:%S", &tm_tmp);
 
         char log[1024] = {0};
-        snprintf(log, sizeof(log), "[F][ last log file:%s from %s to %s, time_diff:%ld, tick_diff:%" PRIu64 "\n", s_last_file_path, last_time_str, now_time_str, now_time-s_last_time, now_tick-s_last_tick);
+        snprintf(log, sizeof(log), "[F][ last log file:%s from %s to %s, time_diff:%ld, tick_diff:%" PRIu64 "\n",
+                 s_last_file_path, last_time_str, now_time_str, now_time - sg_last_file_time, now_tick - s_last_tick);
 
         AutoBuffer tmp_buff;
         sg_log_buff->Write(log, strnlen(log, sizeof(log)), tmp_buff);
@@ -496,7 +501,7 @@ static bool __openlogfile(const std::string& _log_dir) {
 
     memcpy(s_last_file_path, logfilepath, sizeof(s_last_file_path));
     s_last_tick = now_tick;
-    s_last_time = now_time;
+    sg_last_file_time = now_time;
 
 #ifdef __APPLE__
     assert(sg_logfile);
@@ -512,15 +517,13 @@ static void __closelogfile() {
     sg_logfile = NULL;
 }
 
-static bool __cache_logs() {
+static bool __cache_logs(const timeval& _tv) {
     if (sg_cache_logdir.empty() || sg_cache_log_days <= 0) {
         return false;
     }
     
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
     char logfilepath[1024] = {0};
-    __make_logfilename(tv, sg_logdir, sg_logfileprefix.c_str(), LOG_EXT, logfilepath , 1024);
+    __make_logfilename(_tv, sg_logdir, sg_logfileprefix.c_str(), LOG_EXT, logfilepath, sizeof(logfilepath));
     if (boost::filesystem::exists(logfilepath)) {
         return false;
     }
@@ -542,8 +545,16 @@ static void __log2file(const void* _data, size_t _len, bool _move_file) {
 
     ScopedLock lock_file(sg_mutex_log_file);
 
+    // Keep the previous file date on clock rollback, but still select the
+    // segment by size. Cache and log paths must use the same date.
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    if (sg_max_file_size > 0 && tv.tv_sec < sg_last_file_time) {
+        tv.tv_sec = sg_last_file_time;
+    }
+
     if (sg_cache_logdir.empty()) {
-        if (__openlogfile(sg_logdir)) {
+        if (__openlogfile(sg_logdir, tv)) {
             __writefile(_data, _len, sg_logfile);
             if (kAppednerAsync == sg_mode) {
                 __closelogfile();
@@ -552,14 +563,12 @@ static void __log2file(const void* _data, size_t _len, bool _move_file) {
         return;
     }
 
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
     char logcachefilepath[1024] = {0};
 
     __make_logfilename(tv, sg_cache_logdir, sg_logfileprefix.c_str(), LOG_EXT, logcachefilepath , 1024);
     
-    bool cache_logs = __cache_logs();
-    if ((cache_logs || boost::filesystem::exists(logcachefilepath)) && __openlogfile(sg_cache_logdir)) {
+    bool cache_logs = __cache_logs(tv);
+    if ((cache_logs || boost::filesystem::exists(logcachefilepath)) && __openlogfile(sg_cache_logdir, tv)) {
         __writefile(_data, _len, sg_logfile);
         if (kAppednerAsync == sg_mode) {
             __closelogfile();
@@ -581,7 +590,7 @@ static void __log2file(const void* _data, size_t _len, bool _move_file) {
     }
     
     bool write_sucess = false;
-    bool open_success = __openlogfile(sg_logdir);
+    bool open_success = __openlogfile(sg_logdir, tv);
     if (open_success) {
         write_sucess = __writefile(_data, _len, sg_logfile);
         if (kAppednerAsync == sg_mode) {
@@ -594,7 +603,7 @@ static void __log2file(const void* _data, size_t _len, bool _move_file) {
             __closelogfile();
         }
 
-        if (__openlogfile(sg_cache_logdir)) {
+        if (__openlogfile(sg_cache_logdir, tv)) {
             __writefile(_data, _len, sg_logfile);
             if (kAppednerAsync == sg_mode) {
                 __closelogfile();
@@ -992,6 +1001,7 @@ void appender_close() {
 
     ScopedLock lock(sg_mutex_log_file);
     __closelogfile();
+    sg_last_file_time = 0;
 }
 
 void appender_setmode(TAppenderMode _mode) {
